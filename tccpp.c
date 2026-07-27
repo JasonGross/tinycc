@@ -2189,27 +2189,445 @@ static void parse_string(const char *s, int len)
     }
 }
 
-/* we use 64 bit numbers */
-#define BN_SIZE 2
+/* ------------------------------------------------------------------
+   Pure-integer IEEE-754 floating-literal construction.
+   riscv64 port of nix-bootstrapping patch 0013 (arm), extended with a
+   true binary128 (f128) format for riscv64/arm64 long double.
+   Replaces the bn_lshift/bn_zero + ldexp/strtod float-literal path in
+   tccpp.c parse_number().  Builds the IEEE bit pattern with integer
+   arithmetic only (no FP op, no 64-bit type, no multiply), so FP
+   literals parse correctly even when tcc itself was compiled by a
+   compiler/libc without working floating point (mes libc's strtod
+   backend abtod is wrong for any fraction of >= 2 digits and its ldexp
+   is a `return 0;` stub).
+   ------------------------------------------------------------------ */
+/* 768 * 32 = 24576 bits.  tcc's token_buf is STRING_MAX_SIZE (1024) chars, so
+   a literal carries at most ~1023 significant digits (~3400 bits decimal,
+   ~4092 bits hex).  With the f128 subnormal scale 2^16494, the 10^k
+   denominator capped by the +-5000 decimal / +-16800 binary range guards, and
+   the division-normalisation left-shift, the largest intermediate stays under
+   ~20700 bits.  768 limbs leaves comfortable margin, so NO literal that fits
+   tcc's token buffer can overflow the bignum.  Automatic arrays; only touched
+   at parse time. */
+#define BIG_N 768
 
-/* bn = (bn << shift) | or_val */
-static void bn_lshift(unsigned int *bn, int shift, int or_val)
+/* target formats */
+#define FP_FMT_FLOAT  0   /* IEEE binary32:  p=24,  bias=127   */
+#define FP_FMT_DOUBLE 1   /* IEEE binary64:  p=53,  bias=1023  */
+#define FP_FMT_F128   2   /* IEEE binary128: p=113, bias=16383 */
+
+/* ---- bignum primitives (little-endian, fixed BIG_N limbs) ---- */
+
+static void big_zero(unsigned int *a)
 {
     int i;
+    for (i = 0; i < BIG_N; i++) a[i] = 0;
+}
+
+static void big_copy(unsigned int *d, unsigned int *s)
+{
+    int i;
+    for (i = 0; i < BIG_N; i++) d[i] = s[i];
+}
+
+static int big_is_zero(unsigned int *a)
+{
+    int i;
+    for (i = 0; i < BIG_N; i++)
+        if (a[i] != 0) return 0;
+    return 1;
+}
+
+/* index (from 1) of the highest set bit; 0 if a==0 */
+static int big_bitlen(unsigned int *a)
+{
+    int i, b;
     unsigned int v;
-    for(i=0;i<BN_SIZE;i++) {
-        v = bn[i];
-        bn[i] = (v << shift) | or_val;
-        or_val = v >> (32 - shift);
+    for (i = BIG_N - 1; i >= 0; i--) {
+        if (a[i] != 0) {
+            v = a[i];
+            b = 0;
+            while (v != 0) { v = v >> 1; b = b + 1; }
+            return i * 32 + b;
+        }
+    }
+    return 0;
+}
+
+/* -1,0,1 for a<b, a==b, a>b (unsigned) */
+static int big_cmp(unsigned int *a, unsigned int *b)
+{
+    int i;
+    for (i = BIG_N - 1; i >= 0; i--) {
+        if (a[i] != b[i]) {
+            if (a[i] > b[i]) return 1;   /* both unsigned int */
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* a += b  (result assumed to fit in BIG_N limbs) */
+static void big_add(unsigned int *a, unsigned int *b)
+{
+    int i;
+    unsigned int carry, ai, s, c;
+    carry = 0;
+    for (i = 0; i < BIG_N; i++) {
+        ai = a[i];
+        s = ai + b[i];
+        c = 0;
+        if (s < ai) c = 1;
+        s = s + carry;
+        if (s < carry) c = c + 1;   /* c stays <= 1 */
+        a[i] = s;
+        carry = c;
     }
 }
 
-static void bn_zero(unsigned int *bn)
+/* a -= b  (requires a >= b) */
+static void big_sub(unsigned int *a, unsigned int *b)
 {
     int i;
-    for(i=0;i<BN_SIZE;i++) {
-        bn[i] = 0;
+    unsigned int borrow, ai, bi, t, t2, bo;
+    borrow = 0;
+    for (i = 0; i < BIG_N; i++) {
+        ai = a[i];
+        bi = b[i];
+        t = ai - bi;
+        bo = 0;
+        if (ai < bi) bo = 1;
+        t2 = t - borrow;
+        if (t < borrow) bo = bo + 1;
+        a[i] = t2;
+        borrow = bo;
     }
+}
+
+/* a <<= n  (n >= 0) */
+static void big_shl(unsigned int *a, int n)
+{
+    int limb, bit, i;
+    unsigned int carry, v;
+    limb = n / 32;
+    bit = n % 32;
+    if (limb > 0) {
+        for (i = BIG_N - 1; i >= 0; i--) {
+            if (i - limb >= 0) a[i] = a[i - limb];
+            else a[i] = 0;
+        }
+    }
+    if (bit > 0) {
+        carry = 0;
+        for (i = 0; i < BIG_N; i++) {
+            v = a[i];
+            a[i] = (v << bit) | carry;
+            carry = v >> (32 - bit);   /* bit in [1,31] -> shift in [1,31] */
+        }
+    }
+}
+
+/* a >>= 1  (logical) */
+static void big_shr1(unsigned int *a)
+{
+    int i;
+    unsigned int carry, v;
+    carry = 0;
+    for (i = BIG_N - 1; i >= 0; i--) {
+        v = a[i];
+        a[i] = (v >> 1) | carry;
+        carry = (v & 1) << 31;
+    }
+}
+
+/* a = a*10 + digit  (0 <= digit <= 9), via shifts only (10 = 8 + 2) */
+static void big_mul10_add(unsigned int *a, int digit)
+{
+    unsigned int t8[BIG_N], t2[BIG_N], old;
+    int j;
+    big_copy(t8, a); big_shl(t8, 3);
+    big_copy(t2, a); big_shl(t2, 1);
+    big_zero(a);
+    big_add(a, t8);
+    big_add(a, t2);
+    if (digit) {
+        old = a[0];
+        a[0] = old + (unsigned int)digit;
+        if (a[0] < old) {                 /* propagate carry out of limb 0 */
+            j = 1;
+            while (j < BIG_N) {
+                a[j] = a[j] + 1;
+                if (a[j] != 0) break;
+                j = j + 1;
+            }
+        }
+    }
+}
+
+/* ---- 4-limb quotient helpers (quotient <= 113+1 bits for f128) ---- */
+#define FP_QN 4
+
+static int q_bitlen(unsigned int *q)
+{
+    unsigned int v;
+    int b, i;
+    for (i = FP_QN - 1; i >= 0; i--) {
+        if (q[i] != 0) {
+            v = q[i]; b = 0;
+            while (v != 0) { v = v >> 1; b = b + 1; }
+            return i * 32 + b;
+        }
+    }
+    return 0;
+}
+
+static void q_setbit(unsigned int *q, int i)
+{
+    q[i / 32] = q[i / 32] | ((unsigned int)1 << (i % 32));
+}
+
+static void q_inc(unsigned int *q)
+{
+    int i;
+    for (i = 0; i < FP_QN; i++) {
+        q[i] = q[i] + 1;
+        if (q[i] != 0) break;
+    }
+}
+
+static void q_zero(unsigned int *q)
+{
+    int i;
+    for (i = 0; i < FP_QN; i++) q[i] = 0;
+}
+
+/* q = floor(N/D), R = N mod D.  Precondition (from the caller's scaling):
+   bitlen(N)-bitlen(D) is small so the quotient fits in <= 114 bits. */
+static void big_divmod(unsigned int *N, unsigned int *D,
+                       unsigned int *q, unsigned int *R)
+{
+    unsigned int Dsh[BIG_N];
+    int g, i;
+    q_zero(q);
+    big_copy(R, N);
+    if (big_is_zero(D)) return;            /* defensive; never called with D==0 */
+    g = big_bitlen(N) - big_bitlen(D);
+    if (g < 0) return;                     /* q = 0, R = N */
+    big_copy(Dsh, D);
+    big_shl(Dsh, g);
+    for (i = g; i >= 0; i--) {
+        if (big_cmp(R, Dsh) >= 0) {
+            big_sub(R, Dsh);
+            q_setbit(q, i);
+        }
+        big_shr1(Dsh);
+    }
+}
+
+/* ---- assembly ---- */
+
+/* out <- IEEE words from (significand q, biased exponent), for one format.
+   q holds the p-bit (or fewer, for subnormal) significand; the implicit bit
+   is cleared by masking.  out is little-endian 32-bit words:
+   float 1 word, double 2 words, f128 4 words. */
+static void fp_assemble(unsigned int *q, int biased, int fmt, unsigned int *out)
+{
+    if (fmt == FP_FMT_F128) {
+        out[0] = q[0];
+        out[1] = q[1];
+        out[2] = q[2];
+        out[3] = ((unsigned int)biased << 16) | (q[3] & 0xFFFF);
+    } else if (fmt == FP_FMT_DOUBLE) {
+        out[0] = q[0];
+        out[1] = ((unsigned int)biased << 20) | (q[1] & 0xFFFFF);
+    } else {
+        out[0] = ((unsigned int)biased << 23) | (q[0] & 0x7FFFFF);
+    }
+}
+
+static void fp_inf(int fmt, unsigned int *out)
+{
+    if (fmt == FP_FMT_F128) { out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0x7FFF0000; }
+    else if (fmt == FP_FMT_DOUBLE) { out[0] = 0; out[1] = 0x7FF00000; }
+    else { out[0] = 0x7F800000; }
+}
+
+static void fp_zero_out(int fmt, unsigned int *out)
+{
+    out[0] = 0;
+    if (fmt != FP_FMT_FLOAT) out[1] = 0;
+    if (fmt == FP_FMT_F128) { out[2] = 0; out[3] = 0; }
+}
+
+/* Core: value = N/D (nonneg, D != 0), round-to-nearest-even into `out`. */
+static void fp_ratio_to_bits(unsigned int *Nin, unsigned int *Din,
+                             int fmt, unsigned int *out)
+{
+    unsigned int N[BIG_N], D[BIG_N], R[BIG_N], R2[BIG_N], q[FP_QN];
+    int p, bias, emin, emax, Fmin;
+    int sN, sD, E, uexp, diff, want, k, biased, c, roundup;
+
+    if (fmt == FP_FMT_F128)       { p = 113; bias = 16383; emin = -16382; emax = 16383; }
+    else if (fmt == FP_FMT_DOUBLE){ p = 53;  bias = 1023;  emin = -1022;  emax = 1023;  }
+    else                          { p = 24;  bias = 127;   emin = -126;   emax = 127;   }
+    Fmin = emin - (p - 1);
+
+    if (big_is_zero(Nin)) { fp_zero_out(fmt, out); return; }
+
+    /* ---- normalised attempt: bring quotient into [2^(p-1), 2^p) ---- */
+    big_copy(N, Nin);
+    big_copy(D, Din);
+    sN = 0; sD = 0;
+    want = p - 1;
+    diff = big_bitlen(N) - big_bitlen(D);
+    if (diff < want) { k = want - diff; big_shl(N, k); sN = sN + k; }
+    else if (diff > want) { k = diff - want; big_shl(D, k); sD = sD + k; }
+
+    big_divmod(N, D, q, R);
+    while (q_bitlen(q) > p) { big_shl(D, 1); sD = sD + 1; big_divmod(N, D, q, R); }
+    while (q_bitlen(q) < p) { big_shl(N, 1); sN = sN + 1; big_divmod(N, D, q, R); }
+
+    E = sD - sN;
+    uexp = E + (p - 1);
+
+    if (uexp >= emin) {
+        /* normal (or overflow-by-rounding). round-to-nearest-even: 2R vs D */
+        big_copy(R2, R);
+        big_shl(R2, 1);
+        c = big_cmp(R2, D);
+        roundup = 0;
+        if (c > 0) roundup = 1;
+        else if (c == 0) { if (q[0] & 1) roundup = 1; }
+        if (roundup) {
+            q_inc(q);
+            if (q_bitlen(q) > p) {   /* mantissa carried to 2^p */
+                q_zero(q);
+                q_setbit(q, p - 1);  /* = 2^(p-1) */
+                uexp = uexp + 1;
+            }
+        }
+        if (uexp > emax) { fp_inf(fmt, out); return; }
+        biased = uexp + bias;
+        fp_assemble(q, biased, fmt, out);
+        return;
+    }
+
+    /* ---- subnormal: fix exponent to Fmin, q = round(value / 2^Fmin) ---- */
+    /* value / 2^Fmin = Nin * 2^(-Fmin) / Din  (Fmin < 0 so -Fmin > 0) */
+    big_copy(N, Nin);
+    big_shl(N, -Fmin);
+    big_copy(D, Din);
+    big_divmod(N, D, q, R);
+    big_copy(R2, R);
+    big_shl(R2, 1);
+    c = big_cmp(R2, D);
+    roundup = 0;
+    if (c > 0) roundup = 1;
+    else if (c == 0) { if (q[0] & 1) roundup = 1; }
+    if (roundup) q_inc(q);
+    /* q in [0, 2^(p-1)]; ==2^(p-1) is the smallest normal (biased 1) */
+    biased = 0;
+    if (q_bitlen(q) >= p) biased = 1;
+    fp_assemble(q, biased, fmt, out);
+}
+
+/* ---- decimal entry: value = sig * 10^e10, sig given as digit string ---- */
+/* digits: ASCII digits (no dot/exp), ndig of them; e10 the decimal exponent
+   (already accounts for the fractional-point position and any 'e' exponent). */
+static void fp_dec_to_bits(const char *digits, int ndig, int e10,
+                           int fmt, unsigned int *out)
+{
+    unsigned int sig[BIG_N], N[BIG_N], D[BIG_N], ten[BIG_N];
+    int i, blen, de, delim;
+
+    big_zero(sig);
+    for (i = 0; i < ndig; i++)
+        big_mul10_add(sig, digits[i] - '0');
+
+    if (big_is_zero(sig)) { fp_zero_out(fmt, out); return; }
+
+    /* early range guard: de ~ log10(value) = log10(sig) + e10.
+       log10(sig) ~ bitlen(sig)*log10(2) ~ bitlen*30103/100000.
+       Only an OUTER bound: exact overflow/underflow to inf/0/subnormal is
+       decided by fp_ratio_to_bits.  f128 reaches 10^+-4932/-4966. */
+    delim = (fmt == FP_FMT_F128) ? 5000 : 340;
+    blen = big_bitlen(sig);
+    de = (blen * 30103) / 100000 + e10;
+    if (de > delim) { fp_inf(fmt, out); return; }
+    if (de < -delim) { fp_zero_out(fmt, out); return; }
+
+    if (e10 >= 0) {
+        big_copy(N, sig);
+        for (i = 0; i < e10; i++) big_mul10_add(N, 0);   /* N = sig * 10^e10 */
+        big_zero(D); D[0] = 1;
+    } else {
+        big_copy(N, sig);
+        big_zero(ten); ten[0] = 1;
+        for (i = 0; i < -e10; i++) big_mul10_add(ten, 0); /* ten = 10^(-e10) */
+        big_copy(D, ten);
+    }
+    fp_ratio_to_bits(N, D, fmt, out);
+}
+
+/* decimal string entry (as tcc holds it in token_buf): scan digits + optional
+   '.' + optional 'e'/'E' signed exponent; no F/L suffix present. */
+static void fp_dec_str_to_bits(const char *s, int fmt, unsigned int *out)
+{
+    char digits[1088];   /* >= STRING_MAX_SIZE (1024): token_buf digit bound */
+    int n, e10, seen_dot, i, esign, ev;
+    char ch;
+    n = 0; e10 = 0; seen_dot = 0; i = 0;
+    for (;;) {
+        ch = s[i];
+        if (ch == '.') { seen_dot = 1; i = i + 1; continue; }
+        if (ch >= '0' && ch <= '9') {
+            if (n < 1087) { digits[n] = ch; n = n + 1; }
+            if (seen_dot) e10 = e10 - 1;
+            i = i + 1;
+            continue;
+        }
+        break;
+    }
+    if (ch == 'e' || ch == 'E') {
+        i = i + 1;
+        esign = 1; ev = 0;
+        if (s[i] == '+') i = i + 1;
+        else if (s[i] == '-') { esign = -1; i = i + 1; }
+        while (s[i] >= '0' && s[i] <= '9') {
+            /* saturating accumulate: anything past the range guards is
+               inf/0 regardless, and this cannot overflow int */
+            if (ev < 0x4000000) ev = ev * 10 + (s[i] - '0');
+            i = i + 1;
+        }
+        e10 = e10 + esign * ev;
+    }
+    fp_dec_to_bits(digits, n, e10, fmt, out);
+}
+
+/* ---- hex entry: value = M * 2^be, M given as a bignum ---- */
+static void fp_hex_to_bits(unsigned int *M, int be, int fmt, unsigned int *out)
+{
+    unsigned int N[BIG_N], D[BIG_N];
+    int blen, e2, belim;
+
+    if (big_is_zero(M)) { fp_zero_out(fmt, out); return; }
+
+    /* early range guard on the binary exponent of the value.
+       Outer bound only; f128 reaches 2^+-16384/-16494. */
+    belim = (fmt == FP_FMT_F128) ? 16800 : 1200;
+    blen = big_bitlen(M);
+    e2 = blen + be;              /* ~ log2(value) */
+    if (e2 > belim) { fp_inf(fmt, out); return; }
+    if (e2 < -belim) { fp_zero_out(fmt, out); return; }
+
+    if (be >= 0) {
+        big_copy(N, M); big_shl(N, be);
+        big_zero(D); D[0] = 1;
+    } else {
+        big_copy(N, M);
+        big_zero(D); D[0] = 1; big_shl(D, -be);
+    }
+    fp_ratio_to_bits(N, D, fmt, out);
 }
 
 /* parse number in null terminated string 'p' and return it in the
@@ -2218,8 +2636,8 @@ static void parse_number(const char *p)
 {
     int b, t, shift, frac_bits, s, exp_val, ch;
     char *q;
-    unsigned int bn[BN_SIZE];
-    double d;
+    unsigned int hexM[BIG_N];   /* hex-float mantissa, full precision */
+    unsigned int fpout[4];      /* computed IEEE words (little-endian) */
 
     /* number */
     q = token_buf;
@@ -2275,7 +2693,7 @@ static void parse_number(const char *p)
                 shift = 4;
             else 
                 shift = 1;
-            bn_zero(bn);
+            big_zero(hexM);
             q = token_buf;
             while (1) {
                 t = *q++;
@@ -2288,7 +2706,7 @@ static void parse_number(const char *p)
                 } else {
                     t = t - '0';
                 }
-                bn_lshift(bn, shift, t);
+                big_shl(hexM, shift); hexM[0] |= (unsigned int)t;
             }
             frac_bits = 0;
             if (ch == '.') {
@@ -2306,7 +2724,7 @@ static void parse_number(const char *p)
                     }
                     if (t >= b)
                         tcc_error("invalid digit");
-                    bn_lshift(bn, shift, t);
+                    big_shl(hexM, shift); hexM[0] |= (unsigned int)t;
                     frac_bits += shift;
                     ch = *p++;
                 }
@@ -2330,28 +2748,45 @@ static void parse_number(const char *p)
             }
             exp_val = exp_val * s;
             
-            /* now we can generate the number */
-            /* XXX: should patch directly float number */
-            d = (double)bn[1] * 4294967296.0 + (double)bn[0];
-            d = ldexp(d, exp_val - frac_bits);
+            /* generate the IEEE bits from the integer mantissa (hexM)
+               and binary exponent (exp_val - frac_bits) with pure-integer
+               arithmetic; write them through the CValue int view
+               (tokc.tab[]), never through an FP register/op or libc call */
             t = toup(ch);
             if (t == 'F') {
                 ch = *p++;
                 tok = TOK_CFLOAT;
-                /* float : should handle overflow */
-                tokc.f = (float)d;
+                fp_hex_to_bits(hexM, exp_val - frac_bits, FP_FMT_FLOAT, fpout);
+                tokc.tab[0] = fpout[0];
             } else if (t == 'L') {
                 ch = *p++;
                 tok = TOK_CLDOUBLE;
 #ifdef TCC_USING_DOUBLE_FOR_LDOUBLE
-                tokc.d = d;
+                fp_hex_to_bits(hexM, exp_val - frac_bits, FP_FMT_DOUBLE, fpout);
+                tokc.tab[0] = fpout[0];
+                tokc.tab[1] = fpout[1];
+#elif LDOUBLE_SIZE == 16 && (defined TCC_TARGET_RISCV64 || defined TCC_TARGET_ARM64)
+                /* IEEE binary128 long double: full integer path */
+                fp_hex_to_bits(hexM, exp_val - frac_bits, FP_FMT_F128, fpout);
+                tokc.tab[0] = fpout[0];
+                tokc.tab[1] = fpout[1];
+                tokc.tab[2] = fpout[2];
+                tokc.tab[3] = fpout[3];
 #else
-                /* XXX: not large enough */
-                tokc.ld = (long double)d;
+                /* x87 80-bit long double: keep the historical ldexp
+                   reconstruction (needs a working FP libc) */
+                {
+                    double d;
+                    d = (double)hexM[1] * 4294967296.0 + (double)hexM[0];
+                    d = ldexp(d, exp_val - frac_bits);
+                    tokc.ld = (long double)d;
+                }
 #endif
             } else {
                 tok = TOK_CDOUBLE;
-                tokc.d = d;
+                fp_hex_to_bits(hexM, exp_val - frac_bits, FP_FMT_DOUBLE, fpout);
+                tokc.tab[0] = fpout[0];
+                tokc.tab[1] = fpout[1];
             }
         } else {
             /* decimal floats */
@@ -2390,22 +2825,35 @@ static void parse_number(const char *p)
             }
             *q = '\0';
             t = toup(ch);
-            errno = 0;
             if (t == 'F') {
                 ch = *p++;
                 tok = TOK_CFLOAT;
-                tokc.f = strtof(token_buf, NULL);
+                fp_dec_str_to_bits(token_buf, FP_FMT_FLOAT, fpout);
+                tokc.tab[0] = fpout[0];
             } else if (t == 'L') {
                 ch = *p++;
                 tok = TOK_CLDOUBLE;
 #ifdef TCC_USING_DOUBLE_FOR_LDOUBLE
-                tokc.d = strtod(token_buf, NULL);
+                fp_dec_str_to_bits(token_buf, FP_FMT_DOUBLE, fpout);
+                tokc.tab[0] = fpout[0];
+                tokc.tab[1] = fpout[1];
+#elif LDOUBLE_SIZE == 16 && (defined TCC_TARGET_RISCV64 || defined TCC_TARGET_ARM64)
+                /* IEEE binary128 long double: full integer path */
+                fp_dec_str_to_bits(token_buf, FP_FMT_F128, fpout);
+                tokc.tab[0] = fpout[0];
+                tokc.tab[1] = fpout[1];
+                tokc.tab[2] = fpout[2];
+                tokc.tab[3] = fpout[3];
 #else
+                /* x87 80-bit long double: keep strtold (needs FP libc) */
+                errno = 0;
                 tokc.ld = strtold(token_buf, NULL);
 #endif
             } else {
                 tok = TOK_CDOUBLE;
-                tokc.d = strtod(token_buf, NULL);
+                fp_dec_str_to_bits(token_buf, FP_FMT_DOUBLE, fpout);
+                tokc.tab[0] = fpout[0];
+                tokc.tab[1] = fpout[1];
             }
         }
     } else {
